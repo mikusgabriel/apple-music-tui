@@ -168,6 +168,7 @@ class PlayerWindow {
    */
   load(trackId, positionMs, musicUserToken, developerToken) {
     this.create();
+    this._stopPositionTimer();
     this._trackId = trackId;
     this._durationMs = null;
     this._positionMs = clampPosition(positionMs, null);
@@ -237,14 +238,13 @@ class PlayerWindow {
    */
   _handleRendererEvent(event) {
     if (!event || typeof event.type !== 'string') return;
+    if (event.trackId && event.trackId !== this._trackId) return;
 
     switch (event.type) {
       case 'ready': {
         // The DRM license arrived and the queue is set; cancel the load timeout.
         this._clearLoadTimeout();
-        if (typeof event.durationMs === 'number') {
-          this._durationMs = event.durationMs;
-        }
+        this._updateFromEvent(event);
         break;
       }
       case 'playing': {
@@ -461,12 +461,25 @@ function createElectronPlayerWindow() {
   };
   ipcMain.on(EVENT_CHANNEL, onIpc);
 
+  // The first Load and Play may arrive while the player document is opening.
+  // Its deferred script registers the command listener before dom-ready.
+  const pendingCommands = [];
+  let rendererReady = false;
+  win.webContents.once('dom-ready', () => {
+    rendererReady = true;
+    for (const command of pendingCommands.splice(0)) {
+      win.webContents.send(COMMAND_CHANNEL, command);
+    }
+  });
   win.loadFile(path.join(__dirname, 'player.html'));
 
   return {
     send(command) {
-      if (!win.isDestroyed()) {
+      if (win.isDestroyed()) return;
+      if (rendererReady) {
         win.webContents.send(COMMAND_CHANNEL, command);
+      } else {
+        pendingCommands.push(command);
       }
     },
     onEvent(cb) {

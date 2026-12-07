@@ -46,7 +46,8 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::{Frame, Terminal};
 
 use crate::api::{
-    LibraryList, LibrarySection, SearchPagination, SearchResults, SearchSection,
+    EndOfSection, LibraryError, LibraryList, LibraryPage, LibraryRequest, LibrarySection,
+    SearchPagination, SearchRequest, SearchResults, SearchSection, SectionMore,
 };
 use crate::domain::{Domain_Object, PlaybackStatus};
 use crate::ipc::{IpcSender, RequestMethod};
@@ -462,6 +463,8 @@ pub struct App {
     /// enqueues here) makes [`handle_event`] pure and unit-testable while the
     /// loop owns the actual `await`ed IPC send.
     pub pending_requests: Vec<RequestMethod>,
+    /// Track most recently sent to the connected engine, if any.
+    engine_track_id: Option<String>,
     /// The first key of an in-flight two-key chord (e.g. the `g` of `g l`), held
     /// until the next key completes or cancels the chord.
     pub pending_chord: Option<KeyEvent>,
@@ -497,6 +500,13 @@ pub enum FetchRequest {
     /// Run a catalog search for the given validated-at-submit query
     /// (Requirement 2.1). The result replaces the Search view's results.
     Search { query: String },
+    /// Load the next page of a single search category.
+    SearchPage {
+        section: SearchSection,
+        request: SearchRequest,
+    },
+    /// Load the next page of the open library list.
+    LibraryPage(LibraryRequest),
     /// Open a Library section's first page (Requirement 3.2).
     LibrarySection { section: LibrarySection },
     /// Open an album's or playlist's track list (Requirement 3.5).
@@ -513,6 +523,11 @@ pub enum FetchOutcome {
     /// A completed catalog search: either the pagination to display or an error
     /// message (invalid query / request failure, Requirements 2.2, 2.5).
     Search(Result<SearchPagination, String>),
+    SearchPage {
+        section: SearchSection,
+        result: Option<(Vec<Domain_Object>, SectionMore, usize)>,
+    },
+    LibraryPage(Result<LibraryPage, LibraryError>),
     /// A completed library open: either the list to display (with whether it is
     /// a track list, so Enter plays vs. drills) or an error message.
     Library {
@@ -544,6 +559,9 @@ impl App {
             ..Playback_State::default()
         };
         reflect_current_track(&mut playback, &queue);
+        if queue.current.is_some() {
+            playback.position_ms = session.position_seconds.saturating_mul(1000);
+        }
 
         // Select the current track in the Queue view, or the first track when
         // there is no current pointer but the Queue is non-empty.
@@ -564,6 +582,7 @@ impl App {
             music_user_token: None,
             developer_token: None,
             pending_requests: Vec::new(),
+            engine_track_id: None,
             pending_chord: None,
             pending_fetch: None,
             keybindings: None,
@@ -637,10 +656,11 @@ impl App {
             (Some(current), Some(reported)) if current == reported => {}
             _ => return,
         }
+        self.engine_track_id = reported_track_id;
         self.playback.status = status;
         self.playback.position_ms = position_ms;
-        if duration_ms.is_some() {
-            self.playback.duration_ms = duration_ms;
+        if let Some(duration_ms) = duration_ms.filter(|duration| *duration > 0) {
+            self.playback.duration_ms = Some(duration_ms);
         }
         // Keep the persisted session position in step so a quit saves the real
         // elapsed position (Requirement 9.3).
@@ -668,6 +688,7 @@ impl App {
             self.playback.position_ms,
         ));
         self.preview_mode = true;
+        self.engine_track_id = None;
     }
 
     /// Clear the engine-error / preview state after a successful restart and
@@ -747,6 +768,12 @@ impl App {
                 self.enqueue(RequestMethod::Pause);
             }
             PlaybackStatus::Paused | PlaybackStatus::Stopped => {
+                if self.engine_track_id != self.playback.track_id {
+                    let Some(load) = self.load_current(self.playback.position_ms) else {
+                        return;
+                    };
+                    self.enqueue(load);
+                }
                 self.playback.status = PlaybackStatus::Playing;
                 self.enqueue(RequestMethod::Play);
             }
@@ -777,9 +804,13 @@ impl App {
         }
     }
 
-    /// Skip to the next track under the current repeat mode (Requirement 4.3).
+    /// Skip to the next track under the current repeat mode without resuming
+    /// playback when the player is paused or stopped.
     fn next_track(&mut self) {
-        if let Some(transition) = self.queue.next_transition(self.playback.repeat) {
+        if let Some(mut transition) = self.queue.next_transition(self.playback.repeat) {
+            if self.playback.status != PlaybackStatus::Playing {
+                transition.status = PlaybackStatus::Paused;
+            }
             self.apply_transition(transition);
         }
     }
@@ -964,6 +995,36 @@ impl App {
         match outcome {
             FetchOutcome::Search(Ok(pagination)) => self.search.set_results(pagination),
             FetchOutcome::Search(Err(message)) => self.search.set_message(message),
+            FetchOutcome::SearchPage { section, result } => {
+                if let Some(pagination) = &mut self.search.pagination {
+                    match result {
+                        Some((items, more, next_offset)) => {
+                            pagination.apply_fetched_page(section, items, more, next_offset);
+                            if self.search.selected.is_none() && !pagination.results().is_empty() {
+                                self.search.selected = Some(0);
+                            }
+                        }
+                        None => pagination.record_failure(section),
+                    }
+                }
+            }
+            FetchOutcome::LibraryPage(result) => {
+                if let LibraryFocus::List { list, selected, .. } = &mut self.library.focus {
+                    match result {
+                        Ok(page) => {
+                            list.apply_page(page);
+                            if selected.is_none() && !list.is_empty() {
+                                *selected = Some(0);
+                            }
+                        }
+                        Err(LibraryError::SessionExpired) => {
+                            list.record_session_expired();
+                            self.library.message = Some(LibraryError::SessionExpired.message());
+                        }
+                        Err(_) => list.record_failure(),
+                    }
+                }
+            }
             FetchOutcome::Library {
                 result: Ok(list),
                 is_track_list,
@@ -1312,8 +1373,24 @@ const VOLUME_STEP: i64 = 5;
 /// Move the selection down in the active view (Requirement 7.2).
 fn nav_down(app: &mut App) {
     match app.view {
-        View::Search => app.search.select_next(),
-        View::Library => app.library.select_next(),
+        View::Search => {
+            if let Some(request) = app.search.next_page_request() {
+                app.pending_fetch = Some(request);
+            } else {
+                app.search.select_next();
+            }
+        }
+        View::Library => {
+            if let LibraryFocus::List { list, selected, .. } = &mut app.library.focus {
+                if *selected == list.items().len().checked_sub(1) {
+                    if let Some(request) = list.reach_end() {
+                        app.pending_fetch = Some(FetchRequest::LibraryPage(request));
+                        return;
+                    }
+                }
+            }
+            app.library.select_next();
+        }
         View::Queue => app.queue_view.select_next(&app.queue),
     }
 }
@@ -1398,8 +1475,20 @@ async fn send_pending_requests(app: &mut App, engine: Option<&IpcSender>) {
         return;
     };
     for request in requests {
-        if let Err(err) = sender.send(&request).await {
-            log_app_error(&format!("failed to send engine request: {err}"));
+        match sender.send(&request).await {
+            Ok(_) => {
+                if let RequestMethod::Load { track_id, .. } = request {
+                    app.engine_track_id = Some(track_id);
+                }
+            }
+            Err(err) => {
+                log_app_error(&format!("failed to send engine request: {err}"));
+                if matches!(request, RequestMethod::Load { .. } | RequestMethod::Play) {
+                    app.engine_track_id = None;
+                    app.playback.status = PlaybackStatus::Paused;
+                    break;
+                }
+            }
         }
     }
 }
@@ -1494,7 +1583,7 @@ fn render_main_view(frame: &mut Frame, app: &App) {
         idx += 1;
     }
     render_content(frame, chunks[idx], app);
-    render_now_playing(frame, chunks[idx + 1], &app.playback, app.preview_mode);
+    render_now_playing(frame, chunks[idx + 1], app);
 
     // The help overlay is drawn last, over the content area, when toggled on
     // (Requirement 7.3). It lists the keys actually in effect for the active
@@ -1681,34 +1770,33 @@ fn render_nav_bar(
 
 /// Render the Now_Playing_Bar by painting the pure, width-aware line that
 /// [`now_playing::render_line`] computes (Requirement 6).
-fn render_now_playing(
-    frame: &mut Frame,
-    area: ratatui::layout::Rect,
-    playback: &Playback_State,
-    preview_mode: bool,
-) {
-    // In preview-only mode the block title and the track title both carry the
-    // preview label so it is unmistakable that only a 30-second preview plays
-    // (design: "label tracks as previews", task 16.2).
-    let title = if preview_mode {
+fn render_now_playing(frame: &mut Frame, area: Rect, app: &App) {
+    let title = if app.preview_mode {
         "Now Playing (preview)"
     } else {
         "Now Playing"
     };
     let block = Block::default().borders(Borders::ALL).title(title);
     let inner_width = area.width.saturating_sub(2) as usize;
-
-    // When a preview is loaded, label the track title so the Now_Playing_Bar
-    // itself shows the preview marker without changing the authoritative
-    // Playback_State.
-    let line = if preview_mode && playback.track_id.is_some() {
-        let mut labelled = playback.clone();
-        labelled.title = preview::label_as_preview(&playback.title);
-        now_playing::render_line(&labelled, inner_width)
-    } else {
-        now_playing::render_line(playback, inner_width)
-    };
+    let mut playback = app.playback.clone();
+    if app.preview_mode && playback.track_id.is_some() {
+        playback.title = preview::label_as_preview(&playback.title);
+    }
+    playback.duration_ms = now_playing_duration(app);
+    let line = now_playing::render_line(&playback, inner_width);
     frame.render_widget(Paragraph::new(line).block(block), area);
+}
+
+/// Use the selected track's metadata for the displayed total. MusicKit can
+/// still report the previous stream's length after the selection has changed.
+fn now_playing_duration(app: &App) -> Option<u64> {
+    let catalog = app
+        .queue
+        .current
+        .and_then(|index| app.queue.tracks.get(index))
+        .and_then(|track| track.duration_ms)
+        .filter(|duration| *duration > 0);
+    catalog.or(app.playback.duration_ms.filter(|duration| *duration > 0))
 }
 
 /// Listener for process termination signals (SIGINT/SIGTERM/SIGHUP).
@@ -2210,6 +2298,30 @@ impl SearchViewState {
             None => 0,
         };
         self.selected = Some(prev);
+    }
+
+    fn next_page_request(&mut self) -> Option<FetchRequest> {
+        let pagination = self.pagination.as_mut()?;
+        let mut selected = self.selected;
+        for section in SearchSection::ALL {
+            let count = search_section_items(pagination.results(), section).len();
+            match selected {
+                Some(index) if index >= count => {
+                    selected = Some(index - count);
+                    continue;
+                }
+                Some(index) if index + 1 < count => return None,
+                _ => {}
+            }
+            if let EndOfSection::RequestNextPage(request) = pagination.reach_end_of_section(section)
+            {
+                return Some(FetchRequest::SearchPage { section, request });
+            }
+            if selected.is_some() {
+                return None;
+            }
+        }
+        None
     }
 
     /// The currently selected [`Domain_Object`], if any.
@@ -2781,9 +2893,9 @@ pub fn reflect_current_track(playback: &mut Playback_State, queue: &Queue) {
             playback.title = track.title.clone();
             playback.artist = track.artist.clone();
             playback.album = track.album.clone();
-            playback.duration_ms = track.duration_ms;
             if changed {
                 playback.position_ms = 0;
+                playback.duration_ms = track.duration_ms;
             }
         }
         None => {
@@ -3433,6 +3545,7 @@ mod tests {
         let mut app = App::new(session);
         app.configure(10, Some("mut-token".to_string()), Some("dev-token".to_string()));
         app.playback.status = PlaybackStatus::Playing;
+        app.engine_track_id = app.playback.track_id.clone();
         app
     }
 
@@ -3441,6 +3554,32 @@ mod tests {
         let resolution = keybindings::resolve_keybindings(&crate::config::Configuration::default());
         let resolver = KeybindingActionResolver::new(resolution);
         handle_event(Event::Key(press(code)), app, &resolver)
+    }
+
+    #[test]
+    fn first_space_loads_the_restored_track_at_its_saved_position() {
+        let mut session = playing_app().session;
+        session.current_index = Some(1);
+        session.position_seconds = 42;
+        let mut app = App::new(session);
+        app.configure(10, Some("mut-token".to_string()), Some("dev-token".to_string()));
+
+        assert_eq!(app.playback.position_ms, 42_000);
+        assert!(app.pending_requests.is_empty());
+        dispatch_key(&mut app, KeyCode::Char(' '));
+
+        assert_eq!(
+            app.pending_requests,
+            vec![
+                RequestMethod::Load {
+                    track_id: "t1".to_string(),
+                    position_ms: 42_000,
+                    music_user_token: "mut-token".to_string(),
+                    developer_token: "dev-token".to_string(),
+                },
+                RequestMethod::Play,
+            ],
+        );
     }
 
     #[test]
@@ -3475,6 +3614,22 @@ mod tests {
                 RequestMethod::Play,
             ]
         );
+    }
+
+    #[test]
+    fn next_track_while_paused_loads_the_new_track_without_playing() {
+        let mut app = playing_app();
+        app.playback.status = PlaybackStatus::Paused;
+
+        dispatch_key(&mut app, KeyCode::Char('n'));
+
+        assert_eq!(app.queue.current, Some(1));
+        assert_eq!(app.playback.status, PlaybackStatus::Paused);
+        assert!(matches!(
+            app.pending_requests.as_slice(),
+            [RequestMethod::Load { track_id, position_ms: 0, .. }, RequestMethod::Pause]
+                if track_id == "t1"
+        ));
     }
 
     #[test]
@@ -3593,6 +3748,41 @@ mod tests {
         assert_eq!(app.playback.duration_ms, Some(200_000));
         // The persisted session position tracks the engine (to the second).
         assert_eq!(app.session.position_seconds, 42);
+    }
+
+    #[test]
+    fn displayed_duration_stays_stable_when_the_stream_crosses_a_second_boundary() {
+        let mut app = playing_app();
+        assert_eq!(now_playing_duration(&app), Some(200_000));
+
+        let track_id = app.playback.track_id.clone();
+        app.apply_engine_playback(PlaybackStatus::Playing, 1000, Some(199_980), track_id);
+        assert_eq!(app.playback.duration_ms, Some(199_980));
+        assert_eq!(now_playing_duration(&app), Some(200_000));
+    }
+
+    #[test]
+    fn displayed_duration_does_not_flash_the_previous_track_length() {
+        let mut app = playing_app();
+        app.queue.tracks[1].duration_ms = Some(165_000);
+        app.next_track();
+        assert_eq!(app.playback.track_id.as_deref(), Some("t1"));
+        assert_eq!(now_playing_duration(&app), Some(165_000));
+
+        for duration_ms in [200_000, 165_000] {
+            // MusicKit can report the old length under the new track ID.
+            app.apply_engine_playback(
+                PlaybackStatus::Playing,
+                0,
+                Some(duration_ms),
+                Some("t1".to_string()),
+            );
+            assert_eq!(now_playing_duration(&app), Some(165_000));
+        }
+
+        // Tracks with no catalog length still display a known stream length.
+        app.queue.tracks[1].duration_ms = None;
+        assert_eq!(now_playing_duration(&app), Some(165_000));
     }
 
     #[test]
@@ -4088,6 +4278,76 @@ mod view_tests {
         let query = validate_query("q").unwrap();
         let request = SearchRequest::new(&query, "us");
         SearchPagination::new(&request, results, Default::default())
+    }
+
+    #[test]
+    fn search_pagination_appends_before_the_next_section_and_retries_failures() {
+        let mut app = App::new(Session_State::default());
+        let request = SearchRequest::new(&validate_query("q").unwrap(), "us");
+        app.search.set_results(SearchPagination::new(
+            &request,
+            SearchResults {
+                songs: vec![song("s1", None)],
+                albums: vec![album("a1")],
+                ..SearchResults::default()
+            },
+            SectionMore { songs: true, ..SectionMore::default() },
+        ));
+
+        nav_down(&mut app);
+        let page = FetchRequest::SearchPage {
+            section: SearchSection::Songs,
+            request: SearchRequest { offset: 1, ..request },
+        };
+        assert_eq!(app.pending_fetch.take(), Some(page.clone()));
+        app.apply_fetch(FetchOutcome::SearchPage {
+            section: SearchSection::Songs,
+            result: None,
+        });
+        nav_down(&mut app);
+        assert_eq!(app.pending_fetch.take(), Some(page));
+        app.apply_fetch(FetchOutcome::SearchPage {
+            section: SearchSection::Songs,
+            result: Some((vec![song("s2", None)], SectionMore::default(), 2)),
+        });
+
+        assert_eq!(app.search.selected_object(), Some(&song("s1", None)));
+        nav_down(&mut app);
+        assert_eq!(app.search.selected_object(), Some(&song("s2", None)));
+        nav_down(&mut app);
+        assert_eq!(app.search.selected_object(), Some(&album("a1")));
+        assert!(app.pending_fetch.is_none());
+    }
+
+    #[test]
+    fn library_pagination_preserves_selection_and_track_list() {
+        let mut app = App::new(Session_State::default());
+        app.switch_view(View::Library);
+        let mut request = LibraryRequest::tracks(LibrarySection::Playlists, "p1", 0);
+        let mut list = LibraryList::new(request.clone());
+        list.apply_page(library_page(2, true));
+        app.library.open_list(list, true);
+
+        nav_down(&mut app);
+        assert!(app.pending_fetch.is_none());
+        nav_down(&mut app);
+        request.offset = 2;
+        assert_eq!(app.pending_fetch.take(), Some(FetchRequest::LibraryPage(request)));
+        app.apply_fetch(FetchOutcome::LibraryPage(Ok(LibraryPage {
+            items: vec![song("next", None)],
+            ..LibraryPage::default()
+        })));
+
+        let LibraryFocus::List { list, selected, is_track_list } = &app.library.focus else {
+            panic!("expected the playlist's tracks");
+        };
+        assert!(*is_track_list);
+        assert_eq!(*selected, Some(1));
+        assert_eq!(list.items().last(), Some(&song("next", None)));
+        nav_down(&mut app);
+        nav_down(&mut app);
+        assert!(app.pending_fetch.is_none());
+        assert!(matches!(app.library.focus, LibraryFocus::List { selected: Some(2), .. }));
     }
 
     // --- object_row_text (R2.3 / R3.4) ---

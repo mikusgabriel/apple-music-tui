@@ -740,12 +740,28 @@ impl CatalogApi {
         Ok(parse_search_response(&body))
     }
 
-    /// Fetch the next page for one section and return the section's new items,
-    /// the dropped-resource diagnostics, and the refreshed more-available marker
-    /// (Requirement 2.10). Reuses the same transport as
-    /// [`send_search`](CatalogApi::send_search); the caller feeds the returned
-    /// items and marker into [`SearchPagination::apply_page`] so they are
-    /// appended to the end of the section without moving the selection.
+    /// Fetch the initial results and retain each section's pagination marker.
+    pub async fn start_search(
+        &self,
+        query: &str,
+        developer_token: &SecretString,
+        music_user_token: Option<&SecretString>,
+    ) -> Result<SearchPagination, SearchError> {
+        let query = validate_query(query).map_err(SearchError::InvalidQuery)?;
+        let request = self.request_for(&query);
+        let body = self
+            .fetch_search_body(&request, developer_token, music_user_token)
+            .await?;
+        let (results, _) = parse_search_response(&body);
+        let mut pagination = SearchPagination::new(&request, results, parse_section_more(&body));
+        for section in SearchSection::ALL {
+            pagination.next_offsets[section as usize] =
+                search_page_end(&body, section, request.offset);
+        }
+        Ok(pagination)
+    }
+
+    /// Fetch a section's next page with mapping diagnostics and pagination markers.
     pub async fn fetch_next_page(
         &self,
         request: &SearchRequest,
@@ -753,6 +769,20 @@ impl CatalogApi {
         developer_token: &SecretString,
         music_user_token: Option<&SecretString>,
     ) -> Result<(Vec<Domain_Object>, Vec<DroppedResource>, SectionMore), SearchError> {
+        let (items, dropped, more, _) = self
+            .fetch_section_page(request, section, developer_token, music_user_token)
+            .await?;
+        Ok((items, dropped, more))
+    }
+
+    /// Fetch a section's next page and report how far the server offset advanced.
+    pub async fn fetch_section_page(
+        &self,
+        request: &SearchRequest,
+        section: SearchSection,
+        developer_token: &SecretString,
+        music_user_token: Option<&SecretString>,
+    ) -> Result<(Vec<Domain_Object>, Vec<DroppedResource>, SectionMore, usize), SearchError> {
         let body = self
             .fetch_search_body(request, developer_token, music_user_token)
             .await?;
@@ -764,7 +794,7 @@ impl CatalogApi {
             SearchSection::Artists => results.artists,
             SearchSection::Playlists => results.playlists,
         };
-        Ok((items, dropped, more))
+        Ok((items, dropped, more, search_page_end(&body, section, request.offset)))
     }
 
     /// Shared transport: attach the Developer_Token (and Music_User_Token when
@@ -906,18 +936,24 @@ pub fn parse_section_more(body: &Value) -> SectionMore {
     }
 }
 
+fn search_page_end(body: &Value, section: SearchSection, offset: usize) -> usize {
+    let page = &body["results"][section.api_key()];
+    let count = page["data"].as_array().map_or(0, Vec::len);
+    offset.saturating_add(count)
+}
+
 /// The per-section bookkeeping the pagination state machine keeps for one result
 /// section (Requirement 2.10, 2.11).
 ///
-/// Tracks how many items have been loaded (`loaded`, which doubles as the offset
-/// of the next page), whether the Catalog reports more pages (`more_available`),
+/// Tracks how many items have been loaded (`loaded`), whether the Catalog
+/// reports more pages (`more_available`),
 /// whether a next-page request is currently in flight (`loading`, so a second
 /// end-of-list navigation does not launch a duplicate request), and whether the
 /// last next-page attempt failed (`load_error`, which both drives the load-more
 /// error message and arms the retry on the next end-of-list navigation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SectionState {
-    /// Number of items loaded so far; also the offset for the next page request.
+    /// Number of displayable items loaded so far.
     pub loaded: usize,
     /// `true` while the Catalog still advertises a further page for this section.
     pub more_available: bool,
@@ -933,7 +969,7 @@ pub struct SectionState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndOfSection {
     /// A next page should be requested with the carried [`SearchRequest`]
-    /// (offset set to the section's current item count). The caller sends it and
+    /// (offset set to the number of resources already consumed). The caller sends it and
     /// reports the outcome back via
     /// [`SearchPagination::apply_page`] / [`SearchPagination::record_failure`].
     RequestNextPage(SearchRequest),
@@ -972,6 +1008,7 @@ pub struct SearchPagination {
     albums: SectionState,
     artists: SectionState,
     playlists: SectionState,
+    next_offsets: [usize; 4],
 }
 
 impl SearchPagination {
@@ -996,6 +1033,12 @@ impl SearchPagination {
             albums: section(results.albums.len(), more.albums),
             artists: section(results.artists.len(), more.artists),
             playlists: section(results.playlists.len(), more.playlists),
+            next_offsets: SearchSection::ALL.map(|section| match section {
+                SearchSection::Songs => results.songs.len(),
+                SearchSection::Albums => results.albums.len(),
+                SearchSection::Artists => results.artists.len(),
+                SearchSection::Playlists => results.playlists.len(),
+            }),
             results,
         }
     }
@@ -1031,7 +1074,7 @@ impl SearchPagination {
         if !state.more_available || state.loading {
             return EndOfSection::Idle;
         }
-        let offset = state.loaded;
+        let offset = self.next_offsets[section as usize];
         let state = self.state_mut(section);
         state.loading = true;
         state.load_error = false;
@@ -1056,9 +1099,23 @@ impl SearchPagination {
         page: Vec<Domain_Object>,
         page_more: SectionMore,
     ) {
+        let next_offset = self.next_offsets[section as usize].saturating_add(page.len());
+        self.apply_fetched_page(section, page, page_more, next_offset);
+    }
+
+    /// Append a page using the response's raw offset, including skipped resources.
+    pub fn apply_fetched_page(
+        &mut self,
+        section: SearchSection,
+        page: Vec<Domain_Object>,
+        page_more: SectionMore,
+        next_offset: usize,
+    ) {
+        let advanced = next_offset > self.next_offsets[section as usize];
+        self.next_offsets[section as usize] = next_offset;
         let added = page.len();
         self.section_items_mut(section).extend(page);
-        let more = page_more.get(section);
+        let more = page_more.get(section) && advanced;
         let state = self.state_mut(section);
         state.loaded += added;
         state.more_available = more;
@@ -2498,8 +2555,8 @@ pub fn classify_library_status(code: u16) -> Result<(), LibraryError> {
 /// The per-section/per-list bookkeeping the Library pagination state machine
 /// keeps (Requirement 3.2, 3.3, 3.6, 3.7).
 ///
-/// Tracks how many items are loaded (`loaded`, which is also the offset of the
-/// next page), whether the API reports more pages (`more_available`), whether a
+/// Tracks how many displayable items are loaded (`loaded`), whether the API
+/// reports more pages (`more_available`), whether a
 /// request is in flight (`loading`, so a second end-of-list navigation does not
 /// duplicate a request), whether the last request failed (`load_error`, which
 /// drives the "library could not be loaded" message and leaves prior items in
@@ -2507,7 +2564,7 @@ pub fn classify_library_status(code: u16) -> Result<(), LibraryError> {
 /// the token was rejected (`stopped`, Requirement 3.9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LibraryListState {
-    /// Number of items loaded so far; also the offset for the next page.
+    /// Number of displayable items loaded so far.
     pub loaded: usize,
     /// `true` while the API still advertises a further page.
     pub more_available: bool,
@@ -2545,6 +2602,7 @@ pub struct LibraryList {
     /// The accumulated items displayed so far, in stored order.
     items: Vec<Domain_Object>,
     state: LibraryListState,
+    next_offset: usize,
 }
 
 impl LibraryList {
@@ -2552,8 +2610,8 @@ impl LibraryList {
     /// (Requirement 3.2). The caller immediately issues the first page via
     /// [`first_page_request`](LibraryList::first_page_request).
     pub fn new(request: LibraryRequest) -> Self {
-        // Normalise the base request to the first page; per-page offsets are
-        // derived from `loaded` when a page is requested.
+        // Normalise the base request to the first page; the next offset
+        // advances as pages are received.
         let base = LibraryRequest {
             offset: 0,
             ..request
@@ -2562,6 +2620,7 @@ impl LibraryList {
             base,
             items: Vec::new(),
             state: LibraryListState::default(),
+            next_offset: 0,
         }
     }
 
@@ -2618,7 +2677,7 @@ impl LibraryList {
         self.state.loading = true;
         self.state.load_error = false;
         Some(LibraryRequest {
-            offset: self.state.loaded,
+            offset: self.next_offset,
             ..self.base.clone()
         })
     }
@@ -2648,9 +2707,11 @@ impl LibraryList {
     /// in-flight/error flags are cleared.
     pub fn apply_page(&mut self, page: LibraryPage) {
         let added = page.items.len();
+        let consumed = added + page.dropped.len();
+        self.next_offset = self.next_offset.saturating_add(consumed);
         self.items.extend(page.items);
         self.state.loaded += added;
-        self.state.more_available = page.more_available;
+        self.state.more_available = page.more_available && consumed > 0;
         self.state.loading = false;
         self.state.load_error = false;
     }
@@ -2663,9 +2724,10 @@ impl LibraryList {
     /// first item"; an empty refreshed list leaves nothing to select.
     pub fn apply_refresh(&mut self, page: LibraryPage) -> Option<usize> {
         let count = page.items.len();
+        self.next_offset = count + page.dropped.len();
         self.items = page.items;
         self.state.loaded = count;
-        self.state.more_available = page.more_available;
+        self.state.more_available = page.more_available && self.next_offset > 0;
         self.state.loading = false;
         self.state.load_error = false;
         // Selection resets to the first item (Requirement 3.6); none if empty.

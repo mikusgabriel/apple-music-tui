@@ -28,6 +28,8 @@
   /** @type {any} */ let music = null;
   /** Track id of the pending/active load, echoed back on every event. */
   let currentTrackId = null;
+  let activeLoad = null;
+  let trackReady = false;
   /**
    * Resolves when the most recent `load` (catalog-id resolution + setQueue) has
    * finished. The TUI sends `load` and `play` as separate messages; `load` is
@@ -57,6 +59,7 @@
   // ended=5, seeking=6, ...). We key off the names when available and fall back
   // to the numbers.
   function onPlaybackStateChange(evt) {
+    if (!trackReady) return;
     const state = evt && (evt.state !== undefined ? evt.state : evt.oldState);
     const names = window.MusicKit && window.MusicKit.PlaybackStates;
     const is = (name, num) => (names ? state === names[name] : state === num);
@@ -71,6 +74,7 @@
   }
 
   function onPlaybackTimeChange() {
+    if (!trackReady) return;
     emit({ type: 'timeupdate', trackId: currentTrackId, positionMs: positionMs(), durationMs: durationMs() });
   }
 
@@ -98,6 +102,7 @@
       music.addEventListener('playbackStateDidChange', onPlaybackStateChange);
       music.addEventListener('playbackTimeDidChange', onPlaybackTimeChange);
       music.addEventListener('mediaPlaybackError', (e) => {
+        if (!trackReady) return;
         emit({ type: 'error', trackId: currentTrackId, kind: classifyError(e && e.error ? e.error : e) });
       });
     }
@@ -139,6 +144,8 @@
   }
 
   async function handleLoad(command) {
+    activeLoad = command;
+    trackReady = false;
     currentTrackId = command.trackId;
     try {
       console.log('[player] load trackId=' + command.trackId + ' hasDevToken=' + !!command.developerToken + ' hasMut=' + !!command.musicUserToken);
@@ -169,6 +176,7 @@
       let queued = false;
       let lastErr = null;
       for (const strategy of strategies) {
+        if (activeLoad !== command) return;
         try {
           console.log('[player] trying setQueue strategy=' + strategy.name);
           await music.setQueue(strategy.descriptor);
@@ -185,6 +193,7 @@
         }
       }
 
+      if (activeLoad !== command) return;
       if (!queued) {
         // No strategy produced a playable queue: surface as unavailable so the
         // UI can skip rather than appearing to play silence.
@@ -199,8 +208,10 @@
 
       // setQueue drives the DRM license request on the first play; report ready
       // so the main process can transition out of Loading.
+      trackReady = true;
       emit({ type: 'ready', trackId: currentTrackId, durationMs: durationMs() });
     } catch (err) {
+      if (activeLoad !== command) return;
       console.log('[player] load ERROR: name=' + (err && err.name) + ' msg=' + (err && err.message) + ' str=' + String(err));
       const text = String((err && (err.message || err.name)) || err || '').toLowerCase();
       if (/unavailable|not.?found|404|no longer available|no playable/.test(text)) {
@@ -214,12 +225,9 @@
   async function handlePlay() {
     // Wait for any in-flight load (catalog-id resolution + setQueue) so play
     // applies to the newly loaded track rather than racing the old queue.
-    try {
-      await pendingLoad;
-    } catch (_err) {
-      // handleLoad already surfaced its own error; proceed to attempt play.
-    }
-    if (!music) return;
+    const load = pendingLoad;
+    await load;
+    if (load !== pendingLoad || !trackReady) return;
     try {
       // MusicKit rejects play() if the player is already playing ("called
       // without a previous stop() or pause()"). Treat an already-playing state

@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use apple_music_tui::auth::AuthManager;
 use apple_music_tui::config::{self, Configuration};
 use apple_music_tui::api::{
-    validate_query, CatalogApi, LibraryList, LibraryRequest, SearchPagination, SectionMore,
+    CatalogApi, LibraryError, LibraryList, LibraryRequest,
 };
 use apple_music_tui::ipc::{
     resolve_socket_path, IpcClient, IpcSender, Notification, RequestMethod, SignInStatus,
@@ -336,18 +336,7 @@ async fn run(config: Configuration) -> std::io::Result<LoopOutcome> {
     let fetch = move |request: FetchRequest| async move {
         match catalog_api_ref {
             Some(api) => run_fetch(api, fetch_auth, request).await,
-            // No HTTP client could be built: surface a benign message.
-            None => match request {
-                FetchRequest::Search { .. } => {
-                    FetchOutcome::Search(Err("search is unavailable".to_string()))
-                }
-                FetchRequest::LibrarySection { .. } | FetchRequest::LibraryTracks { .. } => {
-                    FetchOutcome::Library {
-                        result: Err("the library could not be loaded".to_string()),
-                        is_track_list: matches!(request, FetchRequest::LibraryTracks { .. }),
-                    }
-                }
-            },
+            None => fetch_failure(request, "search is unavailable".to_string()),
         }
     };
 
@@ -783,8 +772,9 @@ async fn apply_notification(state: &SharedState, notification: Notification) {
             let mut guard = state.lock().await;
             guard.playback.status = status;
             guard.playback.position_ms = position_ms;
-            if let Some(duration_ms) = duration_ms {
-                guard.playback.duration_ms = Some(duration_ms);
+            let duration_ms = duration_ms.filter(|duration| *duration > 0);
+            if guard.playback.track_id != track_id || duration_ms.is_some() {
+                guard.playback.duration_ms = duration_ms;
             }
             // Record which track this report is about so the render loop can
             // ignore stale reports for a track that is no longer current.
@@ -852,43 +842,34 @@ async fn run_fetch(
     let developer_token = match auth.developer_token().await {
         Ok(token) => token,
         Err(err) => {
-            let message = format!("could not reach Apple Music: {err}");
-            return match request {
-                FetchRequest::Search { .. } => FetchOutcome::Search(Err(message)),
-                FetchRequest::LibrarySection { .. } | FetchRequest::LibraryTracks { .. } => {
-                    FetchOutcome::Library {
-                        result: Err("the library could not be loaded".to_string()),
-                        is_track_list: matches!(request, FetchRequest::LibraryTracks { .. }),
-                    }
-                }
-            };
+            return fetch_failure(request, format!("could not reach Apple Music: {err}"));
         }
     };
     let music_user_token = auth.music_user_token();
 
     match request {
-        FetchRequest::Search { query } => {
-            // Validate once so we can both build the request (for pagination) and
-            // report an invalid-query message without sending anything.
-            let valid = match validate_query(&query) {
-                Ok(valid) => valid,
-                Err(err) => return FetchOutcome::Search(Err(err.to_string())),
-            };
-            let search_request = api.request_for(&valid);
-            match api
-                .search(&query, &developer_token, music_user_token.as_ref())
+        FetchRequest::Search { query } => FetchOutcome::Search(
+            api.start_search(&query, &developer_token, music_user_token.as_ref())
                 .await
-            {
-                Ok((results, _dropped)) => {
-                    // The first page carries no load-more markers here; further
-                    // pages are a later enhancement. Capped results still show.
-                    let pagination =
-                        SearchPagination::new(&search_request, results, SectionMore::default());
-                    FetchOutcome::Search(Ok(pagination))
-                }
-                Err(err) => FetchOutcome::Search(Err(err.to_string())),
-            }
-        }
+                .map_err(|err| err.to_string()),
+        ),
+        FetchRequest::SearchPage { section, request } => FetchOutcome::SearchPage {
+            section,
+            result: api
+                .fetch_section_page(
+                    &request,
+                    section,
+                    &developer_token,
+                    music_user_token.as_ref(),
+                )
+                .await
+                .ok()
+                .map(|(items, _, more, next_offset)| (items, more, next_offset)),
+        },
+        FetchRequest::LibraryPage(request) => FetchOutcome::LibraryPage(match &music_user_token {
+            Some(token) => api.fetch_library(&request, &developer_token, token).await,
+            None => Err(LibraryError::SessionExpired),
+        }),
         FetchRequest::LibrarySection { section } => {
             fetch_library_list(api, &developer_token, music_user_token.as_ref(), LibraryRequest::section(section, 0), false).await
         }
@@ -901,6 +882,25 @@ async fn run_fetch(
                 true,
             )
             .await
+        }
+    }
+}
+
+fn fetch_failure(request: FetchRequest, message: String) -> FetchOutcome {
+    match request {
+        FetchRequest::Search { .. } => FetchOutcome::Search(Err(message)),
+        FetchRequest::SearchPage { section, .. } => FetchOutcome::SearchPage {
+            section,
+            result: None,
+        },
+        FetchRequest::LibraryPage(_) => {
+            FetchOutcome::LibraryPage(Err(LibraryError::Transport { cause: message }))
+        }
+        FetchRequest::LibrarySection { .. } | FetchRequest::LibraryTracks { .. } => {
+            FetchOutcome::Library {
+                result: Err("the library could not be loaded".to_string()),
+                is_track_list: matches!(request, FetchRequest::LibraryTracks { .. }),
+            }
         }
     }
 }
@@ -966,4 +966,33 @@ fn install_panic_hook() {
         // Preserve the default behavior (print the panic to stderr).
         default_hook(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn playback_duration_follows_the_reported_track() {
+        let state = mpris::shared_state();
+        for (track_id, duration_ms, expected) in [
+            ("first", Some(185_000), Some(185_000)),
+            ("first", Some(0), Some(185_000)),
+            ("second", None, None),
+            ("second", Some(212_000), Some(212_000)),
+            ("second", None, Some(212_000)),
+        ] {
+            apply_notification(
+                &state,
+                Notification::StateChanged {
+                    status: apple_music_tui::domain::PlaybackStatus::Playing,
+                    position_ms: 0,
+                    duration_ms,
+                    track_id: Some(track_id.to_string()),
+                },
+            )
+            .await;
+            assert_eq!(state.lock().await.playback.duration_ms, expected);
+        }
+    }
 }

@@ -284,6 +284,23 @@ test('pause stops the position timer and reports Paused keeping the position', (
   assert.equal(h.intervals.size, 0); // timer stopped while paused
 });
 
+test('switching tracks stops the old timer and ignores the old track duration', () => {
+  const h = makeHarness();
+  h.player.load('first', 0, 'mut');
+  h.emitEvent({ type: 'playing', trackId: 'first', positionMs: 0, durationMs: 180000 });
+  assert.equal(h.intervals.size, 1);
+
+  h.player.load('second', 0, 'mut');
+  assert.equal(h.intervals.size, 0);
+  h.emitEvent({ type: 'timeupdate', trackId: 'first', positionMs: 42000, durationMs: 180000 });
+  h.emitEvent({ type: 'ready', trackId: 'second', durationMs: 0 });
+  h.emitEvent({ type: 'playing', trackId: 'second', positionMs: 0 });
+  const state = h.notifications.at(-1).params;
+  assert.equal(state.trackId, 'second');
+  assert.equal(state.positionMs, 0);
+  assert.equal(state.durationMs, null);
+});
+
 test('seek clamps to [0, duration] and echoes the applied position', () => {
   const h = makeHarness();
   h.player.create();
