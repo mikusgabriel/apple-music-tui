@@ -7,6 +7,7 @@
 //! subsequent tasks.
 
 pub mod api;
+mod artwork;
 pub mod auth;
 pub mod config;
 pub mod domain;

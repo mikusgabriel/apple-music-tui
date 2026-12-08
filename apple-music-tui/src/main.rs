@@ -331,6 +331,7 @@ async fn run(config: Configuration) -> std::io::Result<LoopOutcome> {
     // library requests on the loop's behalf, attaching the Developer_Token and
     // (for library) the Music_User_Token, and returns a view-ready outcome.
     let catalog_api = CatalogApi::new(config.storefront.clone()).ok();
+    app.set_now_playing_position(config.now_playing_position, catalog_api.clone());
     let catalog_api_ref = catalog_api.as_ref();
     let fetch_auth = &auth;
     let fetch = move |request: FetchRequest| async move {

@@ -25,6 +25,7 @@ pub struct QueueTrack {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub artwork_url: Option<String>,
     pub duration_ms: Option<u64>,
 }
 
@@ -578,7 +579,7 @@ mod tests {
     use super::*;
 
     fn track(id: &str) -> QueueTrack {
-        QueueTrack { track_id: id.to_string(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), duration_ms: Some(180_000) }
+        QueueTrack { track_id: id.to_string(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), artwork_url: None, duration_ms: Some(180_000) }
     }
 
     fn ids(q: &Queue) -> Vec<String> {
@@ -1353,7 +1354,7 @@ mod remove_property_tests {
         let mut q = Queue::new();
         for i in 0..n {
             let id = format!("t{i}");
-            q.add_to_queue(QueueTrack { track_id: id.clone(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), duration_ms: Some(180_000) })
+            q.add_to_queue(QueueTrack { track_id: id.clone(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), artwork_url: None, duration_ms: Some(180_000) })
             .unwrap();
         }
         q.current = Some(current);
@@ -1448,6 +1449,7 @@ mod property_tests {
                 title,
                 artist,
                 album: String::new(),
+                artwork_url: None,
                 duration_ms,
             })
     }
@@ -1515,7 +1517,7 @@ mod property_tests {
     fn arb_nonempty_queue_unique_ids() -> impl Strategy<Value = Queue> {
         (1usize..32).prop_flat_map(|len| {
             let tracks: Vec<QueueTrack> = (0..len)
-                .map(|i| QueueTrack { track_id: format!("t{i}"), title: format!("Title {i}"), artist: format!("Artist {i}"), album: String::new(), duration_ms: Some(180_000) })
+                .map(|i| QueueTrack { track_id: format!("t{i}"), title: format!("Title {i}"), artist: format!("Artist {i}"), album: String::new(), artwork_url: None, duration_ms: Some(180_000) })
                 .collect();
             (Just(tracks), 0..len).prop_map(|(tracks, current)| Queue {
                 tracks,
@@ -1633,7 +1635,7 @@ mod shuffle_roundtrip_property_tests {
     fn arb_nonempty_queue_unique_ids() -> impl Strategy<Value = Queue> {
         (1usize..32).prop_flat_map(|len| {
             let tracks: Vec<QueueTrack> = (0..len)
-                .map(|i| QueueTrack { track_id: format!("t{i}"), title: format!("Title {i}"), artist: format!("Artist {i}"), album: String::new(), duration_ms: Some(180_000) })
+                .map(|i| QueueTrack { track_id: format!("t{i}"), title: format!("Title {i}"), artist: format!("Artist {i}"), album: String::new(), artwork_url: None, duration_ms: Some(180_000) })
                 .collect();
             (Just(tracks), 0..len).prop_map(|(tracks, current)| Queue {
                 tracks,
@@ -1741,7 +1743,7 @@ mod shuffle_property_tests {
     fn arb_nonempty_queue_unique_ids() -> impl Strategy<Value = Queue> {
         (1usize..32).prop_flat_map(|len| {
             let tracks: Vec<QueueTrack> = (0..len)
-                .map(|i| QueueTrack { track_id: format!("t{i}"), title: format!("Title {i}"), artist: format!("Artist {i}"), album: String::new(), duration_ms: Some(180_000) })
+                .map(|i| QueueTrack { track_id: format!("t{i}"), title: format!("Title {i}"), artist: format!("Artist {i}"), album: String::new(), artwork_url: None, duration_ms: Some(180_000) })
                 .collect();
             (Just(tracks), 0..len).prop_map(|(tracks, current)| Queue {
                 tracks,
@@ -1843,7 +1845,7 @@ mod transport_property_tests {
         let mut q = Queue::new();
         for i in 0..len {
             let id = format!("t{i}");
-            q.add_to_queue(QueueTrack { track_id: id.clone(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), duration_ms: Some(180_000) })
+            q.add_to_queue(QueueTrack { track_id: id.clone(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), artwork_url: None, duration_ms: Some(180_000) })
             .unwrap();
         }
         q.current = Some(current);
@@ -1977,7 +1979,7 @@ mod remove_current_property_tests {
     fn arb_nonempty_queue_unique_ids() -> impl Strategy<Value = Queue> {
         (1usize..32).prop_flat_map(|len| {
             let tracks: Vec<QueueTrack> = (0..len)
-                .map(|i| QueueTrack { track_id: format!("t{i}"), title: format!("Title {i}"), artist: format!("Artist {i}"), album: String::new(), duration_ms: Some(180_000) })
+                .map(|i| QueueTrack { track_id: format!("t{i}"), title: format!("Title {i}"), artist: format!("Artist {i}"), album: String::new(), artwork_url: None, duration_ms: Some(180_000) })
                 .collect();
             (Just(tracks), 0..len).prop_map(|(tracks, current)| Queue {
                 tracks,
@@ -2153,6 +2155,7 @@ mod queue_invariant_stateful_property_tests {
                     title: format!("Title {id}"),
                     artist: format!("Artist {id}"),
                     album: String::new(),
+                    artwork_url: None,
                     duration_ms: Some(180_000),
                 })
                 .unwrap();
@@ -2186,6 +2189,7 @@ mod queue_invariant_stateful_property_tests {
                             title: id.clone(),
                             artist: id.clone(),
                             album: String::new(),
+                            artwork_url: None,
                             duration_ms: None,
                         });
                         // Count the add only when it actually grew the Queue.
@@ -2205,6 +2209,7 @@ mod queue_invariant_stateful_property_tests {
                             title: id.clone(),
                             artist: id.clone(),
                             album: String::new(),
+                            artwork_url: None,
                             duration_ms: None,
                         });
                         if res.is_ok() {

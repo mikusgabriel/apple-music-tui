@@ -42,13 +42,15 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 
 use crate::api::{
-    EndOfSection, LibraryError, LibraryList, LibraryPage, LibraryRequest, LibrarySection,
+    CatalogApi, EndOfSection, LibraryError, LibraryList, LibraryPage, LibraryRequest, LibrarySection,
     SearchPagination, SearchRequest, SearchResults, SearchSection, SectionMore,
 };
+use crate::artwork::{self, ArtworkLoader, CoverRenderer};
+use crate::config::{self, NowPlayingPosition};
 use crate::domain::{Domain_Object, PlaybackStatus};
 use crate::ipc::{IpcSender, RequestMethod};
 use crate::keybindings::{self, Resolution, TextInputField, TextInputOutcome};
@@ -107,6 +109,7 @@ pub enum Action {
     Switch(View),
     /// Toggle the help overlay (Requirement 7.3).
     ToggleHelp,
+    NowPlayingSettings,
     /// Sign out of the current Apple ID session (Requirement 1.12).
     SignOut,
     /// Move the selection down one item in the active view (Requirement 7.2).
@@ -245,6 +248,7 @@ fn translate_action(action: keybindings::Action) -> Action {
     match action {
         keybindings::Action::Quit => Action::Quit,
         keybindings::Action::Help => Action::ToggleHelp,
+        keybindings::Action::NowPlayingSettings => Action::NowPlayingSettings,
         keybindings::Action::Search => Action::Switch(View::Search),
         keybindings::Action::OpenLibrary => Action::Switch(View::Library),
         keybindings::Action::OpenQueue => Action::Switch(View::Queue),
@@ -326,6 +330,9 @@ fn keybindings_view(view: View) -> keybindings::View {
 /// error, a caught signal, or a panic all restore the terminal.
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    covers: CoverRenderer,
+    /// Size, banner visibility, and artwork revision of the displayed bitmap.
+    native_cover: Option<(Rect, bool, u64)>,
     /// Whether raw mode / the alternate screen were successfully entered and
     /// therefore need to be reversed on drop.
     active: bool,
@@ -356,6 +363,8 @@ impl TerminalGuard {
         };
         Ok(TerminalGuard {
             terminal,
+            covers: CoverRenderer::detect(),
+            native_cover: None,
             active: true,
         })
     }
@@ -363,6 +372,15 @@ impl TerminalGuard {
     /// Mutable access to the underlying ratatui terminal for drawing.
     pub fn terminal(&mut self) -> &mut Terminal<CrosstermBackend<io::Stdout>> {
         &mut self.terminal
+    }
+
+    fn release_cover(&mut self) -> io::Result<()> {
+        if let Some(id) = self.covers.forget() {
+            // Delete this application's Kitty image and free its pixel data.
+            write!(self.terminal.backend_mut(), "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")?;
+            self.terminal.backend_mut().flush()?;
+        }
+        Ok(())
     }
 
     /// Restore the terminal to its pre-start mode now, before drop.
@@ -379,10 +397,11 @@ impl TerminalGuard {
         let mut stdout = io::stdout();
         // Best-effort: attempt every step even if an earlier one fails, so a
         // single failing call does not leave the terminal in raw mode.
+        let cover = self.release_cover();
         let leave = execute!(stdout, LeaveAlternateScreen, cursor::Show);
         let raw = disable_raw_mode();
         let _ = stdout.flush();
-        leave.and(raw)
+        cover.and(leave).and(raw)
     }
 }
 
@@ -443,6 +462,10 @@ pub struct App {
     /// unavailable, so tracks play as 30-second previews and are labelled as
     /// such in the Now_Playing_Bar (Open Question 3, task 16.2).
     pub preview_mode: bool,
+    now_playing_position: NowPlayingPosition,
+    layout_selection: Option<NowPlayingPosition>,
+    layout_save_failed: bool,
+    artwork: Option<ArtworkLoader>,
     /// Whether the help overlay is currently shown (Requirement 7.3). Toggled
     /// by the Help action.
     pub show_help: bool,
@@ -577,6 +600,10 @@ impl App {
             queue_view,
             engine_error: None,
             preview_mode: false,
+            now_playing_position: NowPlayingPosition::Bottom,
+            layout_selection: None,
+            layout_save_failed: false,
+            artwork: None,
             show_help: false,
             seek_step_seconds: DEFAULT_SEEK_STEP_SECONDS,
             music_user_token: None,
@@ -604,6 +631,15 @@ impl App {
         self.seek_step_seconds = seek_step_seconds;
         self.music_user_token = music_user_token;
         self.developer_token = developer_token;
+    }
+
+    pub fn set_now_playing_position(
+        &mut self,
+        position: NowPlayingPosition,
+        catalog: Option<CatalogApi>,
+    ) {
+        self.now_playing_position = position;
+        self.artwork = ArtworkLoader::new(catalog);
     }
 
     /// Supply the resolved keybindings so the help overlay reflects the keys
@@ -968,23 +1004,7 @@ impl App {
             // out of scope for play-next / add-to-queue here.
             View::Library | View::Queue => return None,
         };
-        match object {
-            Domain_Object::Song {
-                id,
-                name,
-                artist_name,
-                album_name,
-                duration_ms,
-                ..
-            } => Some(QueueTrack {
-                track_id: id.clone(),
-                title: name.clone(),
-                artist: artist_name.clone(),
-                album: album_name.clone(),
-                duration_ms: *duration_ms,
-            }),
-            _ => None,
-        }
+        song_to_queue_track(object)
     }
 
     /// Apply a completed [`FetchOutcome`] to the view state (Requirements 2.3,
@@ -1103,7 +1123,7 @@ where
 
     // Initial draw so the main view is visible before the first event
     // (Requirement 10.1).
-    draw(guard, app)?;
+    draw(guard, app).await?;
 
     loop {
         tokio::select! {
@@ -1127,6 +1147,21 @@ where
                                     }
                                 }
                             }
+                            EventResult::SaveNowPlayingPosition => {
+                                let position = app.now_playing_position;
+                                let result = tokio::task::spawn_blocking(move || {
+                                    config::save_now_playing_position(position)
+                                })
+                                .await
+                                .map_err(io::Error::other)
+                                .and_then(|result| result);
+                                app.layout_save_failed = result.is_err();
+                                if let Err(err) = result {
+                                    log_app_error(&format!("could not save Now Playing position: {err}"));
+                                } else {
+                                    app.layout_selection = None;
+                                }
+                            }
                             EventResult::Continue => {}
                         }
                         // Send any engine requests the dispatch enqueued
@@ -1141,11 +1176,11 @@ where
                         // in-progress message (e.g. "searching…") immediately.
                         if let Some(request) = app.pending_fetch.take() {
                             app.loading = true;
-                            draw(guard, app)?;
+                            draw(guard, app).await?;
                             let outcome = fetch(request).await;
                             app.apply_fetch(outcome);
                         }
-                        draw(guard, app)?;
+                        draw(guard, app).await?;
                     }
                     // Input stream error or EOF (e.g. stdin closed): treat as a
                     // request to quit cleanly so we still save and tear down.
@@ -1193,7 +1228,7 @@ where
                 if let Some((status, position_ms, duration_ms, track_id)) = playback_watch() {
                     app.apply_engine_playback(status, position_ms, duration_ms, track_id);
                 }
-                draw(guard, app)?;
+                draw(guard, app).await?;
             }
         }
     }
@@ -1210,6 +1245,7 @@ enum EventResult {
     /// showing (Requirement 4.10, task 16.2); attempt a Playback_Engine
     /// restart.
     RestartEngine,
+    SaveNowPlayingPosition,
 }
 
 /// The key that triggers a Playback_Engine restart from the error banner
@@ -1232,6 +1268,9 @@ const RESTART_KEY: char = 'r';
 fn handle_event(event: Event, app: &mut App, resolver: &dyn ActionResolver) -> EventResult {
     match event {
         Event::Key(key) if key.kind == KeyEventKind::Press => {
+            if let Some(selection) = app.layout_selection {
+                return handle_layout_settings(key, app, resolver, selection);
+            }
             // While the engine-error banner is showing, the restart key triggers
             // a Playback_Engine restart (Requirement 4.10, task 16.2). It is
             // handled before the normal resolver so the offered action is always
@@ -1249,6 +1288,11 @@ fn handle_event(event: Event, app: &mut App, resolver: &dyn ActionResolver) -> E
             // before binding resolution so a letter like `n` types a character
             // instead of triggering NextTrack.
             if app.view == View::Search && app.search.query_focused {
+                if matches!(key.code, KeyCode::F(_))
+                    && resolver.resolve(app.view, key) == Action::NowPlayingSettings
+                {
+                    return dispatch_action(Action::NowPlayingSettings, app);
+                }
                 return handle_search_input(key, app);
             }
 
@@ -1266,6 +1310,33 @@ fn handle_event(event: Event, app: &mut App, resolver: &dyn ActionResolver) -> E
         // Resize and other events fall through to a redraw by the caller.
         _ => EventResult::Continue,
     }
+}
+
+fn handle_layout_settings(
+    key: KeyEvent,
+    app: &mut App,
+    resolver: &dyn ActionResolver,
+    selection: NowPlayingPosition,
+) -> EventResult {
+    match key.code {
+        KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => {
+            app.layout_selection = Some(NowPlayingPosition::Bottom);
+        }
+        KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => {
+            app.layout_selection = Some(NowPlayingPosition::Right);
+        }
+        KeyCode::Enter => {
+            app.now_playing_position = selection;
+            return EventResult::SaveNowPlayingPosition;
+        }
+        KeyCode::Esc => app.layout_selection = None,
+        _ => match resolver.resolve(app.view, key) {
+            Action::NowPlayingSettings => app.layout_selection = None,
+            Action::Quit => return EventResult::Quit,
+            _ => {}
+        },
+    }
+    EventResult::Continue
 }
 
 /// Handle a key press while the Search query field has focus (Requirements 2.1,
@@ -1314,6 +1385,11 @@ fn dispatch_action(action: Action, app: &mut App) -> EventResult {
             app.search.query_focused = view == View::Search;
         }
         Action::ToggleHelp => app.show_help = !app.show_help,
+        Action::NowPlayingSettings => {
+            app.layout_selection = Some(app.now_playing_position);
+            app.layout_save_failed = false;
+            app.show_help = false;
+        }
         // Sign-out requires the Auth/engine wiring the loop does not own; record
         // it so the surrounding layer (main.rs) can act. For now it is a no-op
         // on view state so the key is recognized rather than silently dropped.
@@ -1532,8 +1608,37 @@ async fn shutdown(
 }
 
 /// Draw one frame: the main-view layout skeleton plus the live Now_Playing_Bar.
-fn draw(guard: &mut TerminalGuard, app: &App) -> io::Result<()> {
-    guard.terminal().draw(|frame| render_main_view(frame, app))?;
+async fn draw(guard: &mut TerminalGuard, app: &mut App) -> io::Result<()> {
+    if let Some(artwork) = &mut app.artwork {
+        let track = if app.now_playing_position == NowPlayingPosition::Right {
+            app.queue.current.and_then(|index| app.queue.tracks.get(index))
+        } else {
+            None
+        };
+        artwork
+            .update(track, app.developer_token.as_deref(), app.music_user_token.as_deref())
+            .await;
+    }
+    if guard.covers.is_native() {
+        let size = guard.terminal.size()?;
+        let area = Rect::new(0, 0, size.width, size.height);
+        let native_cover = if has_now_playing_sidebar(area, app) {
+            app.artwork.as_ref().and_then(|loader| {
+                loader.image.as_ref().map(|_| (area, app.engine_error.is_some(), loader.revision))
+            })
+        } else {
+            None
+        };
+        if guard.native_cover.is_some() && guard.native_cover != native_cover {
+            guard.release_cover()?;
+            // Native bitmaps can cover cells Ratatui still considers blank.
+            guard.terminal.clear()?;
+        }
+        guard.native_cover = native_cover;
+    }
+
+    let TerminalGuard { terminal, covers, .. } = guard;
+    terminal.draw(|frame| render_main_view(frame, app, Some(covers)))?;
     Ok(())
 }
 
@@ -1547,18 +1652,22 @@ fn draw(guard: &mut TerminalGuard, app: &App) -> io::Result<()> {
 /// the views and the Now_Playing_Bar fit each column/row dimension. It performs
 /// no terminal I/O itself; it only paints `frame`.
 pub fn render_app(frame: &mut Frame, app: &App) {
-    render_main_view(frame, app);
+    render_main_view(frame, app, None);
+}
+
+fn has_now_playing_sidebar(area: Rect, app: &App) -> bool {
+    app.now_playing_position == NowPlayingPosition::Right
+        && area.width >= 64
+        && area.height >= 13
 }
 
 /// Render the main-view layout skeleton (Requirement 10.1).
 ///
-/// Three vertical regions: a one-line navigation bar at the top, the view's
-/// content area in the middle (a labelled placeholder until tasks 13.2/13.3
-/// fill it in), and the Now_Playing_Bar at the bottom. This is the "navigation
-/// and playback status areas visible, with loading placeholders allowed"
-/// layout the startup deadline requires.
-fn render_main_view(frame: &mut Frame, app: &App) {
+/// Keep the navigation above the active view and place playback information
+/// beside it when the right panel has room, or below it otherwise.
+fn render_main_view(frame: &mut Frame, app: &App, covers: Option<&mut CoverRenderer>) {
     let area = frame.area();
+    let graphics = covers.as_deref().map_or("Terminal graphics: text only", CoverRenderer::graphics_label);
 
     // A one-line engine-error banner is inserted above the content when the
     // Playback_Engine failed to start or the connection was lost (Requirement
@@ -1569,28 +1678,81 @@ fn render_main_view(frame: &mut Frame, app: &App) {
         constraints.push(Constraint::Length(1)); // engine-error banner
     }
     constraints.push(Constraint::Min(1)); // view content
-    constraints.push(Constraint::Length(3)); // Now_Playing_Bar (bordered)
+    let sidebar = has_now_playing_sidebar(area, app);
+    if !sidebar {
+        constraints.push(Constraint::Length(3));
+    }
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
         .split(area);
 
-    render_nav_bar(frame, chunks[0], app.view, app.loading, app.spinner_frame);
+    render_nav_bar(frame, chunks[0], app);
     let mut idx = 1;
     if let Some(error) = &app.engine_error {
         render_engine_error_banner(frame, chunks[idx], error);
         idx += 1;
     }
-    render_content(frame, chunks[idx], app);
-    render_now_playing(frame, chunks[idx + 1], app);
+    let content = if sidebar {
+        let panel_width = (area.width / 3).clamp(28, 44);
+        let [content, panel] = Layout::horizontal([
+            Constraint::Min(1),
+            Constraint::Length(panel_width),
+        ])
+        .areas(chunks[idx]);
+        render_now_playing_panel(frame, panel, app, covers);
+        content
+    } else {
+        render_now_playing(frame, chunks[idx + 1], app);
+        chunks[idx]
+    };
+    render_content(frame, content, app);
 
     // The help overlay is drawn last, over the content area, when toggled on
     // (Requirement 7.3). It lists the keys actually in effect for the active
     // view (plus global bindings), honoring any config overrides.
     if app.show_help {
-        render_help_overlay(frame, chunks[idx], app);
+        render_help_overlay(frame, content, app);
     }
+    if let Some(selection) = app.layout_selection {
+        render_layout_settings(frame, content, selection, app.layout_save_failed, graphics);
+    }
+}
+
+fn render_layout_settings(
+    frame: &mut Frame,
+    area: Rect,
+    selection: NowPlayingPosition,
+    save_failed: bool,
+    graphics: &'static str,
+) {
+    let panel = centered_rect(34, if save_failed { 8 } else { 7 }, area);
+    let block = Block::bordered().title(" Now Playing layout ");
+    let inner = block.inner(panel);
+    let mut lines = Vec::new();
+    for (position, label) in [
+        (NowPlayingPosition::Bottom, "Bottom bar"),
+        (NowPlayingPosition::Right, "Right panel with artwork"),
+    ] {
+        let selected = selection == position;
+        let marker = if selected { "› " } else { "  " };
+        let style = if selected {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(format!("{marker}{label}"), style));
+    }
+    if save_failed {
+        lines.push(Line::styled("Could not save layout", Style::default().fg(Color::Yellow)));
+    }
+    lines.push(Line::styled(graphics, Style::default().fg(Color::Gray)));
+    lines.push(Line::default());
+    lines.push(Line::styled("↑/↓ Move · Enter Save · Esc Back", Style::default().fg(Color::Gray)));
+    frame.render_widget(Clear, panel);
+    frame.render_widget(block, panel);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Render the help overlay for the active view (Requirements 7.3, 7.4).
@@ -1729,20 +1891,14 @@ fn render_content(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 /// Render the top navigation bar, highlighting the active view.
-fn render_nav_bar(
-    frame: &mut Frame,
-    area: ratatui::layout::Rect,
-    active: View,
-    loading: bool,
-    spinner_frame: usize,
-) {
+fn render_nav_bar(frame: &mut Frame, area: Rect, app: &App) {
     let mut spans = Vec::new();
     for (idx, view) in View::ALL.iter().enumerate() {
         if idx > 0 {
             spans.push(ratatui::text::Span::raw("  "));
         }
         let label = format!("[{}] {}", idx + 1, view.title());
-        let style = if *view == active {
+        let style = if *view == app.view {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {
             Style::default()
@@ -1753,9 +1909,9 @@ fn render_nav_bar(
     // A small animated spinner on the right edge of the nav bar while a search
     // or library open is in flight (Requirements 2, 3), so a non-instant fetch
     // is visibly "loading" instead of looking frozen.
-    if loading {
+    if app.loading {
         const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-        let glyph = FRAMES[spinner_frame % FRAMES.len()];
+        let glyph = FRAMES[app.spinner_frame % FRAMES.len()];
         spans.push(ratatui::text::Span::raw("   "));
         spans.push(ratatui::text::Span::styled(
             format!("{glyph} loading…"),
@@ -1771,20 +1927,160 @@ fn render_nav_bar(
 /// Render the Now_Playing_Bar by painting the pure, width-aware line that
 /// [`now_playing::render_line`] computes (Requirement 6).
 fn render_now_playing(frame: &mut Frame, area: Rect, app: &App) {
+    let block = now_playing_block(app);
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let playback = displayed_playback(app);
+    let line = now_playing::render_line(&playback, inner_width);
+    frame.render_widget(Paragraph::new(line).block(block), area);
+}
+
+fn now_playing_block(app: &App) -> Block<'static> {
     let title = if app.preview_mode {
         "Now Playing (preview)"
     } else {
         "Now Playing"
     };
-    let block = Block::default().borders(Borders::ALL).title(title);
-    let inner_width = area.width.saturating_sub(2) as usize;
+    Block::default().borders(Borders::ALL).title(title)
+}
+
+fn displayed_playback(app: &App) -> Playback_State {
     let mut playback = app.playback.clone();
     if app.preview_mode && playback.track_id.is_some() {
         playback.title = preview::label_as_preview(&playback.title);
     }
     playback.duration_ms = now_playing_duration(app);
-    let line = now_playing::render_line(&playback, inner_width);
-    frame.render_widget(Paragraph::new(line).block(block), area);
+    playback
+}
+
+fn render_now_playing_panel(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    covers: Option<&mut CoverRenderer>,
+) {
+    let block = now_playing_block(app).padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let playback = displayed_playback(app);
+    let fields = now_playing::resolve_fields(&playback);
+    if fields.nothing_playing {
+        frame.render_widget(Paragraph::new("Nothing playing").centered(), inner);
+        return;
+    }
+
+    const DETAILS_HEIGHT: u16 = 9;
+    let cover_area = Rect {
+        x: inner.x + 1,
+        y: inner.y + 1,
+        width: inner.width.saturating_sub(2),
+        height: inner.height.saturating_sub(DETAILS_HEIGHT + 2),
+    };
+    let cover_area = Rect {
+        height: cover_area.height.min(cover_area.width / 2),
+        ..cover_area
+    };
+    let details_y = if cover_area.is_empty() {
+        inner.y
+    } else {
+        render_album_cover(frame, cover_area, app, covers);
+        cover_area.bottom() + 1
+    };
+
+    let details = Rect {
+        y: details_y,
+        height: inner.bottom().saturating_sub(details_y),
+        ..inner
+    };
+    let [track, progress, timing, _, controls] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Min(0),
+        Constraint::Length(3),
+    ])
+    .areas(details);
+
+    let title = Style::default().add_modifier(Modifier::BOLD);
+    let subdued = Style::default().fg(Color::Gray);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(fields.title, title),
+            Line::styled(fields.artist, subdued),
+            Line::styled(fields.album, subdued),
+        ]),
+        track,
+    );
+
+    let ratio = match playback.duration_ms {
+        Some(duration) if duration > 0 => playback.position_ms.min(duration) as f64 / duration as f64,
+        _ => 0.0,
+    };
+    frame.render_widget(
+        Gauge::default()
+            .ratio(ratio)
+            .label("")
+            .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray)),
+        progress,
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("{} / {}", fields.elapsed, fields.duration)),
+            Line::from(fields.status),
+        ]),
+        timing,
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(format!("Volume {}", fields.volume), subdued),
+            Line::styled(fields.shuffle, subdued),
+            Line::styled(fields.repeat, subdued),
+        ]),
+        controls,
+    );
+}
+
+fn render_album_cover(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    mut covers: Option<&mut CoverRenderer>,
+) {
+    let loader = app.artwork.as_ref();
+    if let Some((image, revision)) =
+        loader.and_then(|loader| loader.image.as_ref().map(|image| (image, loader.revision)))
+    {
+        if covers.as_mut().is_some_and(|renderer| renderer.render(frame, area, image, revision)) {
+            return;
+        }
+        // A terminal cell is roughly twice as tall as it is wide.
+        let scale = (f64::from(area.width) / f64::from(image.width()))
+            .min(f64::from(area.height) * 2.0 / f64::from(image.height()));
+        let width = ((f64::from(image.width()) * scale) as u16).max(1);
+        let height = ((f64::from(image.height()) * scale / 2.0) as u16).max(1);
+        let cover = Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.y + (area.height - height) / 2,
+            width,
+            height,
+        };
+        if let Some(renderer) = covers {
+            renderer.render_text_cover(image, revision, cover, frame.buffer_mut());
+        } else {
+            artwork::render_cover(image, cover, frame.buffer_mut());
+        }
+    } else {
+        let message = if loader.is_some_and(ArtworkLoader::is_loading) {
+            "Loading artwork…"
+        } else {
+            "No album artwork"
+        };
+        let row = Rect { y: area.y + area.height / 2, height: 1, ..area };
+        frame.render_widget(
+            Paragraph::new(message).centered().style(Style::default().fg(Color::Gray)),
+            row,
+        );
+    }
 }
 
 /// Use the selected track's metadata for the displayed total. MusicKit can
@@ -2053,12 +2349,14 @@ pub fn song_to_queue_track(object: &Domain_Object) -> Option<QueueTrack> {
             artist_name,
             album_name,
             duration_ms,
+            artwork_url,
             ..
         } => Some(QueueTrack {
             track_id: id.clone(),
             title: name.clone(),
             artist: artist_name.clone(),
             album: album_name.clone(),
+            artwork_url: artwork_url.clone(),
             duration_ms: *duration_ms,
         }),
         _ => None,
@@ -2830,6 +3128,7 @@ pub fn queue_from_session(session: &Session_State) -> Queue {
             title: t.title.clone(),
             artist: t.artist.clone(),
             album: t.album.clone(),
+            artwork_url: t.artwork_url.clone(),
             duration_ms: t.duration_ms,
         })
         .collect();
@@ -2863,6 +3162,7 @@ pub fn sync_session_queue(session: &mut Session_State, queue: &Queue) {
                 title: t.title.clone(),
                 artist: t.artist.clone(),
                 album: t.album.clone(),
+                artwork_url: t.artwork_url.clone(),
                 duration_ms: t.duration_ms,
             })
             .collect(),
@@ -3367,6 +3667,7 @@ mod tests {
                     title: "Song".to_string(),
                     artist: "Artist".to_string(),
                     album: String::new(),
+                    artwork_url: None,
                     duration_ms: Some(200_000),
                 }],
             },
@@ -3535,7 +3836,7 @@ mod tests {
     /// `load` requests are produced, and playing status.
     fn playing_app() -> App {
         let tracks = (0..3)
-            .map(|i| SerializedTrack { track_id: format!("t{i}"), title: format!("Song {i}"), artist: "Artist".to_string(), album: String::new(), duration_ms: Some(200_000) })
+            .map(|i| SerializedTrack { track_id: format!("t{i}"), title: format!("Song {i}"), artist: "Artist".to_string(), album: String::new(), artwork_url: None, duration_ms: Some(200_000) })
             .collect();
         let session = Session_State {
             queue: SerializedQueue { tracks },
@@ -3682,7 +3983,7 @@ mod tests {
     fn ordered_queue(ids: &[&str]) -> Queue {
         let tracks = ids
             .iter()
-            .map(|id| QueueTrack { track_id: (*id).to_string(), title: format!("Title {id}"), artist: "Artist".to_string(), album: String::new(), duration_ms: Some(200_000) })
+            .map(|id| QueueTrack { track_id: (*id).to_string(), title: format!("Title {id}"), artist: "Artist".to_string(), album: String::new(), artwork_url: None, duration_ms: Some(200_000) })
             .collect();
         Queue {
             tracks,
@@ -3963,6 +4264,84 @@ mod tests {
             rows.push(line);
         }
         rows
+    }
+
+    #[test]
+    fn right_now_playing_panel_draws_cover_and_falls_back_on_narrow_terminals() {
+        let mut app = playing_app();
+        app.set_now_playing_position(NowPlayingPosition::Right, None);
+        app.artwork.as_mut().unwrap().image = Some(image::RgbImage::from_fn(16, 16, |_, y| {
+            image::Rgb(if y < 8 { [230, 80, 18] } else { [18, 80, 230] })
+        }));
+
+        let rows = render_to_rows(&app, 100, 36);
+        let heading = rows[1].split_once("Now Playing").unwrap().0.chars().count();
+        assert!(heading > 60);
+        let (cover_y, cover_row) = rows.iter().enumerate().find(|(_, row)| row.contains('▀')).unwrap();
+        assert_eq!(cover_y, 3);
+        let left = cover_row.chars().position(|cell| cell == '▀').unwrap();
+        let right = 99 - cover_row.chars().rev().position(|cell| cell == '▀').unwrap();
+        assert!((left - (heading - 1)).abs_diff(99 - right) <= 1);
+        assert!(rows.iter().any(|row| row.contains("Song 0")));
+        assert!(rows.iter().any(|row| row.contains("0:00 / 3:20")));
+        let time_row = rows.iter().position(|row| row.contains("0:00 / 3:20")).unwrap();
+        assert!(rows[time_row + 1].contains("playing"));
+        assert!(time_row + 2 < 32);
+        for (row, label) in rows[32..35].iter().zip(["Volume", "shuffle", "repeat"]) {
+            assert!(row.contains(label));
+        }
+
+        let rows = render_to_rows(&app, 45, 20);
+        assert!(rows[17].contains("Now Playing"));
+        assert!(!rows.iter().any(|row| row.contains('▀')));
+    }
+
+    #[test]
+    fn f2_opens_layout_settings_without_adding_a_navigation_tab() {
+        let mut app = playing_app();
+        app.search.query_focused = true;
+        let rows = render_to_rows(&app, 100, 30);
+        assert!(!rows[0].contains("Now Playing"));
+        assert!(rows[27].contains("Now Playing"));
+
+        assert_eq!(dispatch_key(&mut app, KeyCode::F(2)), EventResult::Continue);
+        let rows = render_to_rows(&app, 100, 30);
+        assert!(rows.iter().any(|row| row.contains("Right panel with artwork")));
+        assert_eq!(app.now_playing_position, NowPlayingPosition::Bottom);
+        dispatch_key(&mut app, KeyCode::Down);
+        dispatch_key(&mut app, KeyCode::Esc);
+        assert_eq!(app.layout_selection, None);
+        assert_eq!(app.now_playing_position, NowPlayingPosition::Bottom);
+
+        dispatch_key(&mut app, KeyCode::F(2));
+        dispatch_key(&mut app, KeyCode::Down);
+        assert_eq!(
+            dispatch_key(&mut app, KeyCode::Enter),
+            EventResult::SaveNowPlayingPosition,
+        );
+        assert!(app.search.query_focused);
+        assert_eq!(app.now_playing_position, NowPlayingPosition::Right);
+        assert!(app.pending_requests.is_empty());
+    }
+
+    #[test]
+    fn a_song_cover_survives_the_queue_session_round_trip() {
+        let artwork_url = Some("https://example.test/{w}x{h}.jpg".to_string());
+        let song = Domain_Object::Song {
+            id: "song".to_string(),
+            name: "Song".to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: "Album".to_string(),
+            duration_ms: None,
+            artwork_url: artwork_url.clone(),
+            is_playable: true,
+        };
+        let queue = song_to_queue(&song).unwrap();
+        let mut session = Session_State::default();
+        sync_session_queue(&mut session, &queue);
+        let bytes = serde_json::to_vec(&session).unwrap();
+        let restored = App::new(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(restored.queue.tracks[0].artwork_url, artwork_url);
     }
 
     #[test]
@@ -4876,7 +5255,7 @@ mod queue_view_tests {
     use crate::domain::PlaybackStatus;
 
     fn qtrack(id: &str, dur_ms: Option<u64>) -> QueueTrack {
-        QueueTrack { track_id: id.to_string(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), duration_ms: dur_ms }
+        QueueTrack { track_id: id.to_string(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), artwork_url: None, duration_ms: dur_ms }
     }
 
     fn queue_of(ids: &[&str]) -> Queue {
@@ -4945,7 +5324,7 @@ mod queue_view_tests {
     #[test]
     fn queue_row_missing_duration_and_blank_text_fall_back_to_unknown() {
         let mut q = Queue::new();
-        q.tracks.push(QueueTrack { track_id: "1".to_string(), title: String::new(), artist: String::new(), album: String::new(), duration_ms: None });
+        q.tracks.push(QueueTrack { track_id: "1".to_string(), title: String::new(), artist: String::new(), album: String::new(), artwork_url: None, duration_ms: None });
         q.current = Some(0);
         let rows = queue_rows(&q);
         match &rows[0] {
@@ -5167,6 +5546,7 @@ mod queue_view_tests {
                         title: "Title a".to_string(),
                         artist: "Artist a".to_string(),
                         album: String::new(),
+                        artwork_url: None,
                         duration_ms: Some(180_000),
                     },
                     SerializedTrack {
@@ -5174,6 +5554,7 @@ mod queue_view_tests {
                         title: "Title b".to_string(),
                         artist: "Artist b".to_string(),
                         album: String::new(),
+                        artwork_url: None,
                         duration_ms: Some(180_000),
                     },
                 ],

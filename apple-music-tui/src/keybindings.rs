@@ -55,6 +55,8 @@ pub enum Action {
     Quit,
     /// Show the help overlay (Requirement 7.3, default `?`).
     Help,
+    /// Open the Now Playing layout settings.
+    NowPlayingSettings,
     /// Focus the search query field (Requirement 2).
     Search,
     /// Open the Library view (Requirement 3).
@@ -114,6 +116,7 @@ impl Action {
             Action::NavBack => "nav_back",
             Action::Quit => "quit",
             Action::Help => "help",
+            Action::NowPlayingSettings => "now_playing_settings",
             Action::Search => "search",
             Action::OpenLibrary => "open_library",
             Action::OpenQueue => "open_queue",
@@ -147,6 +150,7 @@ impl Action {
             Action::NavBack => "Back",
             Action::Quit => "Quit",
             Action::Help => "Help",
+            Action::NowPlayingSettings => "Now Playing settings",
             Action::Search => "Search",
             Action::OpenLibrary => "Open Library",
             Action::OpenQueue => "Open Queue",
@@ -199,6 +203,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::NavBack,
     Action::Quit,
     Action::Help,
+    Action::NowPlayingSettings,
     Action::Search,
     Action::OpenLibrary,
     Action::OpenQueue,
@@ -523,6 +528,7 @@ fn default_binding_specs() -> Vec<(Action, &'static [&'static str])> {
         // Global.
         (Action::Quit, &["q"]),
         (Action::Help, &["?"]),
+        (Action::NowPlayingSettings, &["f2"]),
         // View switching accepts both the mnemonic key/chord and the number
         // row (1/2/3) as a familiar alternative (Requirement 7.2).
         (Action::Search, &["/", "1"]),

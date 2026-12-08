@@ -258,6 +258,7 @@ fn track(id: &str, title: &str, artist: &str, duration_ms: Option<u64>) -> Queue
         title: title.to_string(),
         artist: artist.to_string(),
         album: String::new(),
+        artwork_url: None,
         duration_ms,
     }
 }

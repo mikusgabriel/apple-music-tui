@@ -811,7 +811,7 @@ mod tests {
     use crate::queue::QueueTrack;
 
     fn track(id: &str) -> QueueTrack {
-        QueueTrack { track_id: id.to_string(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), duration_ms: Some(180_000) }
+        QueueTrack { track_id: id.to_string(), title: format!("Title {id}"), artist: format!("Artist {id}"), album: String::new(), artwork_url: None, duration_ms: Some(180_000) }
     }
 
     fn queue_with(ids: &[&str], current: Option<usize>) -> Queue {

@@ -697,6 +697,42 @@ impl CatalogApi {
         SearchRequest::new(query, &self.storefront)
     }
 
+    /// Read artwork metadata for a track saved before sessions stored its URL.
+    pub(crate) async fn fetch_song_artwork_url(
+        &self,
+        track_id: &str,
+        developer_token: &str,
+        music_user_token: Option<&str>,
+    ) -> Option<String> {
+        let id = percent_encode(track_id);
+        let path = if track_id.starts_with("i.") {
+            music_user_token?;
+            format!("me/library/songs/{id}")
+        } else {
+            format!("catalog/{}/songs/{id}", self.storefront)
+        };
+        let mut request = self
+            .client
+            .get(format!("{API_HOST}/v1/{path}"))
+            .bearer_auth(developer_token)
+            .header("Origin", WEB_PLAYER_ORIGIN)
+            .header("Referer", format!("{WEB_PLAYER_ORIGIN}/"));
+        if let Some(token) = music_user_token {
+            request = request.header("Music-User-Token", token);
+        }
+
+        let body: Value = request
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        non_empty_string(artwork_url(body.pointer("/data/0/attributes/artwork")))
+    }
+
     /// Run a catalog search for `raw_query` (Requirement 2.1, 2.2).
     ///
     /// Validates the query first: an invalid query returns

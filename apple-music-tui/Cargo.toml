@@ -1,11 +1,14 @@
 [package]
 name = "apple-music-tui"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "A lightweight, keyboard-driven Apple Music terminal UI for Linux"
 
 [dependencies]
 ratatui = "0.29"
+ratatui-image = { version = "8.1", default-features = false, features = ["crossterm"] }
+rustix = { version = "0.38", features = ["event"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 # `event-stream` exposes crossterm's async `EventStream`, which the TUI render
 # loop selects on alongside signals and the Now_Playing_Bar tick (task 13.1).
 crossterm = { version = "0.28", features = ["event-stream"] }
@@ -17,6 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 toml_edit = "0.22"
+tempfile = "3"
 zbus = "4"
 # Optional OS secret-service keyring backend for the Token_Store (Requirement
 # 1.5). Pinned exactly; the default `v1` feature pulls the zbus-backed

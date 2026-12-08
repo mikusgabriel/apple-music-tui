@@ -63,6 +63,24 @@ pub const MAX_SEEK_STEP_SECONDS: u32 = 300;
 /// Music default storefront.
 pub const DEFAULT_STOREFRONT: &str = "us";
 
+/// Placement of playback information in the terminal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NowPlayingPosition {
+    #[default]
+    Bottom,
+    Right,
+}
+
+impl NowPlayingPosition {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Right => "right",
+        }
+    }
+}
+
 /// User configuration, serialized as TOML.
 ///
 /// `keybindings` overlays the defaults (Requirement 7.4); keys are action names
@@ -78,6 +96,8 @@ pub struct Configuration {
     pub mpris_enabled: bool,
     /// Token storage backend (Requirement 1.5, default File).
     pub token_store_backend: TokenStoreBackend,
+    #[serde(default)]
+    pub now_playing_position: NowPlayingPosition,
     /// Keybinding overlays mapping action name -> key sequence (Requirement 7.4).
     pub keybindings: BTreeMap<String, String>,
 }
@@ -89,6 +109,7 @@ impl Default for Configuration {
             seek_step_seconds: DEFAULT_SEEK_STEP_SECONDS,
             mpris_enabled: false,
             token_store_backend: TokenStoreBackend::default(),
+            now_playing_position: NowPlayingPosition::default(),
             keybindings: BTreeMap::new(),
         }
     }
@@ -153,6 +174,7 @@ const KNOWN_SETTINGS: &[&str] = &[
     "seek_step_seconds",
     "mpris_enabled",
     "token_store_backend",
+    "now_playing_position",
     "keybindings",
 ];
 
@@ -191,6 +213,9 @@ pub fn parse_config(text: &str) -> Result<(Configuration, Vec<ConfigWarning>), C
             "token_store_backend" => {
                 config.token_store_backend = parse_backend(item, line)?;
             }
+            "now_playing_position" => {
+                config.now_playing_position = parse_now_playing_position(item, line)?;
+            }
             "keybindings" => {
                 config.keybindings = parse_keybindings(text, item, line)?;
             }
@@ -204,7 +229,7 @@ pub fn parse_config(text: &str) -> Result<(Configuration, Vec<ConfigWarning>), C
         }
     }
 
-    debug_assert!(KNOWN_SETTINGS.len() == 5);
+    debug_assert!(KNOWN_SETTINGS.len() == 6);
     Ok((config, warnings))
 }
 
@@ -307,6 +332,22 @@ fn parse_backend(item: &toml_edit::Item, line: usize) -> Result<TokenStoreBacken
     }
 }
 
+fn parse_now_playing_position(
+    item: &toml_edit::Item,
+    line: usize,
+) -> Result<NowPlayingPosition, ConfigError> {
+    let setting = "now_playing_position";
+    match item.as_str().ok_or_else(|| type_error(setting, line, "string"))? {
+        "bottom" => Ok(NowPlayingPosition::Bottom),
+        "right" => Ok(NowPlayingPosition::Right),
+        _ => Err(ConfigError {
+            setting: Some(setting.to_string()),
+            line,
+            message: "expected `bottom` or `right`".to_string(),
+        }),
+    }
+}
+
 fn parse_keybindings(
     text: &str,
     item: &toml_edit::Item,
@@ -370,7 +411,7 @@ const ISO_3166_1_ALPHA2: &[&str] = &[
 /// Serialize a [`Configuration`] to TOML that [`parse_config`] accepts without
 /// error (Requirement 8.4).
 ///
-/// The output contains only the five Configuration settings; `Configuration`
+/// The output contains only Configuration settings; `Configuration`
 /// holds no tokens or other credentials, so the printed TOML never contains any
 /// (Requirement 8.4). Parsing the result reproduces an equal `Configuration`,
 /// including every Keybinding (Requirement 8.5 round-trip).
@@ -387,6 +428,7 @@ pub fn print_config(config: &Configuration) -> String {
     doc["seek_step_seconds"] = toml_edit::value(config.seek_step_seconds as i64);
     doc["mpris_enabled"] = toml_edit::value(config.mpris_enabled);
     doc["token_store_backend"] = toml_edit::value(backend_to_str(config.token_store_backend));
+    doc["now_playing_position"] = toml_edit::value(config.now_playing_position.as_str());
 
     // Only emit the keybindings table when there are overrides; an empty table
     // round-trips to an empty map just the same, but omitting it keeps the
@@ -482,6 +524,39 @@ pub fn config_dir() -> Option<PathBuf> {
 /// `~/.config/apple-music-tui/config.toml`.
 pub fn config_file_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(CONFIG_FILE))
+}
+
+/// Update the layout setting while preserving the rest of the user's TOML.
+pub(crate) fn save_now_playing_position(position: NowPlayingPosition) -> io::Result<()> {
+    let path = config_file_path()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "config directory unavailable"))?;
+    save_now_playing_position_at(&path, position)
+}
+
+fn save_now_playing_position_at(path: &Path, position: NowPlayingPosition) -> io::Result<()> {
+    // Write through a symlink by replacing its target, leaving the link intact.
+    let path = path.canonicalize()?;
+    let text = fs::read_to_string(&path)?;
+    let (config, _) = parse_config(&text).map_err(io::Error::other)?;
+    if config.now_playing_position == position {
+        return Ok(());
+    }
+
+    let mut doc = text.parse::<toml_edit::DocumentMut>().map_err(io::Error::other)?;
+    let key = "now_playing_position";
+    let mut value = toml_edit::Value::from(position.as_str());
+    if let Some(existing) = doc.get(key).and_then(toml_edit::Item::as_value) {
+        *value.decor_mut() = existing.decor().clone();
+    }
+    doc[key] = toml_edit::Item::Value(value);
+
+    let directory = path.parent().ok_or_else(|| io::Error::other("config has no parent directory"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.as_file().set_permissions(fs::metadata(&path)?.permissions())?;
+    temporary.write_all(doc.to_string().as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    Ok(())
 }
 
 /// Pure resolver for the config directory from the given environment values, so
@@ -749,7 +824,7 @@ mod tests {
     #[test]
     fn printer_output_contains_no_credentials() {
         // Configuration holds no tokens or credentials, so the printed form must
-        // emit only the five known settings (Requirement 8.4). `token` appears
+        // emit only the known settings (Requirement 8.4). `token` appears
         // only as part of the benign `token_store_backend` setting name, never
         // as a value, so we assert the output is exactly the known settings
         // rather than scanning for substrings.
@@ -789,7 +864,7 @@ mod tests {
     #[test]
     fn printed_default_is_exact_toml_content() {
         // The concrete default file written when the Config_File is absent
-        // (Requirement 8.2): the four default settings in print order, each on
+        // (Requirement 8.2): the default settings in print order, each on
         // its own line, with no keybindings table. This pins the exact bytes so
         // a change to the default content is caught deliberately.
         let printed = print_config(&Configuration::default());
@@ -798,6 +873,7 @@ storefront = \"us\"
 seek_step_seconds = 10
 mpris_enabled = false
 token_store_backend = \"File\"
+now_playing_position = \"bottom\"
 ";
         assert_eq!(printed, expected);
     }
@@ -809,6 +885,7 @@ token_store_backend = \"File\"
             seek_step_seconds: 45,
             mpris_enabled: true,
             token_store_backend: TokenStoreBackend::Keyring,
+            now_playing_position: NowPlayingPosition::Right,
             keybindings: BTreeMap::new(),
         };
         config
@@ -822,6 +899,34 @@ token_store_backend = \"File\"
         let (restored, warnings) = parse_config(&printed).expect("round-trip parses");
         assert_eq!(restored, config);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn saving_now_playing_position_preserves_config_comments_and_keybindings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let original = "# My config\nstorefront = \"ca\"\n\n[keybindings]\nquit = \"ctrl+q\" # keep\n";
+        fs::write(&path, original).unwrap();
+
+        save_now_playing_position_at(&path, NowPlayingPosition::Right).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        let (config, _) = parse_config(&saved).unwrap();
+        assert_eq!(config.now_playing_position, NowPlayingPosition::Right);
+        assert_eq!(config.storefront, "ca");
+        assert_eq!(config.keybindings["quit"], "ctrl+q");
+        assert!(saved.starts_with("# My config"));
+        assert!(saved.contains("quit = \"ctrl+q\" # keep"));
+
+        let annotated = saved.replace(
+            "now_playing_position = \"right\"",
+            "now_playing_position = \"right\" # layout comment",
+        );
+        fs::write(&path, &annotated).unwrap();
+        save_now_playing_position_at(&path, NowPlayingPosition::Bottom).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            annotated.replace("\"right\"", "\"bottom\""),
+        );
     }
 
     #[test]
@@ -1203,15 +1308,17 @@ mod property_tests {
                 Just(TokenStoreBackend::File),
                 Just(TokenStoreBackend::Keyring),
             ],
+            prop_oneof![Just(NowPlayingPosition::Bottom), Just(NowPlayingPosition::Right)],
             btree_map(".*", ".*", 0..8),
         )
             .prop_map(
-                |(storefront, seek_step_seconds, mpris_enabled, token_store_backend, keybindings)| {
+                |(storefront, seek_step_seconds, mpris_enabled, token_store_backend, now_playing_position, keybindings)| {
                     Configuration {
                         storefront,
                         seek_step_seconds,
                         mpris_enabled,
                         token_store_backend,
+                        now_playing_position,
                         keybindings,
                     }
                 },
@@ -1265,6 +1372,10 @@ mod property_tests {
                     TokenStoreBackend::Keyring => "Keyring",
                 }
             ),
+            "now_playing_position" => format!(
+                "now_playing_position = \"{}\"\n",
+                config.now_playing_position.as_str(),
+            ),
             other => unreachable!("unexpected scalar setting {other}"),
         }
     }
@@ -1284,15 +1395,15 @@ mod property_tests {
         #[test]
         fn property_config_applies_defaults_for_absent_settings(
             full in arbitrary_configuration(),
-            // Independent present/absent choice for each of the four scalar
-            // settings plus the keybindings table, in declaration order.
-            present in prop::collection::vec(any::<bool>(), 5),
+            // One choice for each of the five scalar settings and the table.
+            present in prop::collection::vec(any::<bool>(), 6),
         ) {
             let scalars = [
                 "storefront",
                 "seek_step_seconds",
                 "mpris_enabled",
                 "token_store_backend",
+                "now_playing_position",
             ];
 
             // Build the Config_File from only the present settings. A valid
@@ -1306,13 +1417,13 @@ mod property_tests {
                 }
             }
 
-            // The keybindings table is the fifth present/absent choice. An empty
+            // The keybindings table is the last present/absent choice. An empty
             // table and an absent table both mean "no overrides", so only treat
             // keybindings as present when kept and non-empty. Reuse the printer's
             // table rendering (via a keybindings-only Configuration) so arbitrary
             // action names and key sequences are escaped exactly as the parser
             // expects.
-            let keybindings_present = present[4] && !full.keybindings.is_empty();
+            let keybindings_present = present[5] && !full.keybindings.is_empty();
             if keybindings_present {
                 let only_keys = Configuration {
                     keybindings: full.keybindings.clone(),
@@ -1336,6 +1447,7 @@ mod property_tests {
                 seek_step_seconds: if present[1] { full.seek_step_seconds } else { defaults.seek_step_seconds },
                 mpris_enabled: if present[2] { full.mpris_enabled } else { defaults.mpris_enabled },
                 token_store_backend: if present[3] { full.token_store_backend } else { defaults.token_store_backend },
+                now_playing_position: if present[4] { full.now_playing_position } else { defaults.now_playing_position },
                 keybindings: if keybindings_present { full.keybindings.clone() } else { defaults.keybindings.clone() },
             };
 
