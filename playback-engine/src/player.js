@@ -97,7 +97,7 @@
     if (!music) {
       music = await window.MusicKit.configure({
         developerToken: developerToken || '',
-        app: { name: 'apple-music-tui', build: '0.2.1' },
+        app: { name: 'apple-music-tui', build: '0.2.2' },
       });
       music.addEventListener('playbackStateDidChange', onPlaybackStateChange);
       music.addEventListener('playbackTimeDidChange', onPlaybackTimeChange);

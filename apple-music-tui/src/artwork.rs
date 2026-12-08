@@ -186,15 +186,6 @@ impl CoverRenderer {
             .is_some_and(|picker| picker.protocol_type() != ProtocolType::Halfblocks)
     }
 
-    pub(crate) fn graphics_label(&self) -> &'static str {
-        match self.picker.as_ref().map(Picker::protocol_type) {
-            Some(ProtocolType::Kitty) => "Terminal graphics: Kitty",
-            Some(ProtocolType::Sixel) => "Terminal graphics: Sixel",
-            Some(ProtocolType::Iterm2) => "Terminal graphics: iTerm2",
-            _ => "Terminal graphics: text only",
-        }
-    }
-
     pub(crate) fn forget(&mut self) -> Option<u32> {
         match self.encoded.take()?.1.protocol_type_owned() {
             StatefulProtocolType::Kitty(kitty) => Some(kitty.unique_id),

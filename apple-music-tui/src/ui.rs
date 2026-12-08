@@ -1667,7 +1667,6 @@ fn has_now_playing_sidebar(area: Rect, app: &App) -> bool {
 /// beside it when the right panel has room, or below it otherwise.
 fn render_main_view(frame: &mut Frame, app: &App, covers: Option<&mut CoverRenderer>) {
     let area = frame.area();
-    let graphics = covers.as_deref().map_or("Terminal graphics: text only", CoverRenderer::graphics_label);
 
     // A one-line engine-error banner is inserted above the content when the
     // Playback_Engine failed to start or the connection was lost (Requirement
@@ -1716,7 +1715,7 @@ fn render_main_view(frame: &mut Frame, app: &App, covers: Option<&mut CoverRende
         render_help_overlay(frame, content, app);
     }
     if let Some(selection) = app.layout_selection {
-        render_layout_settings(frame, content, selection, app.layout_save_failed, graphics);
+        render_layout_settings(frame, content, selection, app.layout_save_failed);
     }
 }
 
@@ -1725,9 +1724,8 @@ fn render_layout_settings(
     area: Rect,
     selection: NowPlayingPosition,
     save_failed: bool,
-    graphics: &'static str,
 ) {
-    let panel = centered_rect(34, if save_failed { 8 } else { 7 }, area);
+    let panel = centered_rect(34, if save_failed { 7 } else { 6 }, area);
     let block = Block::bordered().title(" Now Playing layout ");
     let inner = block.inner(panel);
     let mut lines = Vec::new();
@@ -1747,7 +1745,6 @@ fn render_layout_settings(
     if save_failed {
         lines.push(Line::styled("Could not save layout", Style::default().fg(Color::Yellow)));
     }
-    lines.push(Line::styled(graphics, Style::default().fg(Color::Gray)));
     lines.push(Line::default());
     lines.push(Line::styled("↑/↓ Move · Enter Save · Esc Back", Style::default().fg(Color::Gray)));
     frame.render_widget(Clear, panel);
