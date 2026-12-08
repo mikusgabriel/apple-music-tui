@@ -2,7 +2,8 @@
 
 A keyboard-driven Apple Music client for Linux. Search the catalog, browse your library, and manage your queue from the terminal.
 
-<img width="400" alt="Apple Music TUI search screen" src="https://github.com/user-attachments/assets/7649631d-5420-491c-8d6a-575869afd1f5" />
+<img width="1104" height="677" alt="image" src="https://github.com/user-attachments/assets/4dd384e6-d62c-4435-b6cb-2f054ffac5e2" />
+
 
 ## Install
 
