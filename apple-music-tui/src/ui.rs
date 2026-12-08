@@ -42,7 +42,7 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 
 use crate::api::{
@@ -2016,11 +2016,13 @@ fn render_now_playing_panel(
         Some(duration) if duration > 0 => playback.position_ms.min(duration) as f64 / duration as f64,
         _ => 0.0,
     };
+    let filled = (f64::from(progress.width) * ratio).round() as usize;
+    let remaining = usize::from(progress.width) - filled;
     frame.render_widget(
-        Gauge::default()
-            .ratio(ratio)
-            .label("")
-            .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray)),
+        Paragraph::new(Line::from(vec![
+            Span::styled("━".repeat(filled), Style::default().fg(Color::Cyan)),
+            Span::styled("─".repeat(remaining), Style::default().fg(Color::Gray)),
+        ])),
         progress,
     );
     frame.render_widget(
@@ -4294,6 +4296,17 @@ mod tests {
         let rows = render_to_rows(&app, 45, 20);
         assert!(rows[17].contains("Now Playing"));
         assert!(!rows.iter().any(|row| row.contains('▀')));
+    }
+
+    #[test]
+    fn right_panel_progress_has_no_gap_past_halfway() {
+        let mut app = playing_app();
+        app.set_now_playing_position(NowPlayingPosition::Right, None);
+        app.playback.position_ms = 160_000;
+        let rows = render_to_rows(&app, 100, 36);
+        let time_row = rows.iter().position(|row| row.contains("2:40 / 3:20")).unwrap();
+        let progress = format!("{}{}", "━".repeat(23), "─".repeat(6));
+        assert!(rows[time_row - 1].contains(&progress));
     }
 
     #[test]
